@@ -119,5 +119,5 @@ def test_detect_ats_ignores_noise_and_flags_unsupported():
     assert ats.detect_ats('<a href="https://boards.greenhouse.io/embed/job_board/js?for=real">')[0][1] == "real"
     hits = ats.detect_ats('<a href="https://acme.wd5.myworkdayjobs.com/en-US/careers">')
     assert hits == [("workday", "acme", False)]
-    mixed = ats.detect_ats('<a href="https://acme.bamboohr.com/careers">b</a><a href="https://jobs.lever.co/acme">l</a>')
-    assert mixed[0][0] == "lever" and mixed[1][0] == "bamboohr"
+    mixed = ats.detect_ats('<a href="https://acme.icims.com/jobs">b</a><a href="https://jobs.lever.co/acme">l</a>')
+    assert mixed[0][0] == "lever" and mixed[1][0] == "icims"

@@ -20,7 +20,16 @@ CAREER_TEXT = re.compile(r"\b(careers?|jobs?|join (?:us|our team|the team)|we(?:
 CAREER_HREF = re.compile(r"(careers?|/jobs?\b|join[-_]?us|work[-_]?with[-_]?us|hiring|openings|vacanc|/team/join|/company/jobs)", re.I)
 COMMON_PATHS = ["/careers", "/jobs", "/careers/", "/company/careers", "/about/careers", "/join", "/join-us", "/work-with-us", "/company/jobs"]
 JOB_LINK = re.compile(r"/(jobs?|careers?|positions?|openings?|opportunit\w*|vacanc\w*|roles?)/[^/?#]{4,}", re.I)
+# Boards that can be guessed from the name with one cheap request each. Not Workable: it answers 429 after a few guesses,
+# and then refuses the boards we really track as well.
+PROBED = ("greenhouse", "lever", "ashby", "gem")
+MAX_PAGES = 6                           # career-related pages read per company
 HIDDEN_ATS_HINT = re.compile(r"[?&](gh_jid|gh_src)=|[?&]ashby_jid=", re.I)
+TEAMTAILOR_SITE = re.compile(r"assets[\w-]*\.teamtailor-cdn\.com", re.I)
+
+
+def domain_host(url: str) -> str:
+    return (urlparse(url).hostname or "").lower()
 
 
 @dataclass
@@ -74,7 +83,9 @@ def board_belongs(jobs: list[RawJob], name: str, domain: str | None) -> bool:
     toks = "".join(distinctive_tokens(name))
     label = registrable_label(domain) if domain else ""
     for j in jobs[:15]:
-        blob = re.sub(r"[^a-z0-9]", "", f"{j.title} {j.description[:6000]} {j.url}".lower())
+        # A link to the board itself proves nothing: it contains the name we guessed. A link to their own site does.
+        own = j.url if label and registrable_label(domain_of(j.url or "")) == label else ""
+        blob = re.sub(r"[^a-z0-9]", "", f"{j.title} {j.description[:6000]} {own}".lower())
         if toks and len(toks) >= 3 and toks in blob:
             return True
         if label and len(label) >= 4 and label in blob:
@@ -86,7 +97,7 @@ def probe_boards(fetcher: Fetcher, name: str, domain: str | None) -> tuple[str, 
     """Guess ATS board slugs. A board is accepted only when its postings mention the company; if several verify
     (companies migrate between ATSs and leave stale boards behind) the live, largest one wins."""
     best: tuple[tuple, str, str] | None = None   # (rank, ats, slug)
-    for ats_name in ("greenhouse", "lever", "ashby"):
+    for ats_name in PROBED:
         fn = ats_mod.ADAPTERS[ats_name][0]
         for slug in slug_candidates(name, domain)[:3]:
             jobs = fn(fetcher, slug, 400)
@@ -125,6 +136,10 @@ def discover(fetcher: Fetcher, website: str, name: str, *, probe: bool = True) -
                 info.careers_url = ats_mod.board_url(name_, slug) if page_url == base else page_url
                 return True
             unsupported = unsupported or (name_, slug, ats_mod.board_link(page_html, name_, slug) or page_url)
+        if TEAMTAILOR_SITE.search(page_html):       # a Teamtailor career site on the company's own domain
+            info.ats, info.ats_slug, info.ats_confidence, info.supported = "teamtailor", domain_host(page_url), "linked", True
+            info.careers_url = page_url
+            return True
         return False
 
     if consider(html, base):
@@ -137,7 +152,10 @@ def discover(fetcher: Fetcher, website: str, name: str, *, probe: bool = True) -
     seen_pages = set()
     page_html_for_careers: dict[str, str] = {}
     first_ok: str | None = None
-    for url in candidates[:6]:
+    queue = list(candidates[:MAX_PAGES])
+    found_on: dict[str, str] = {}           # page -> the careers page that linked to it
+    while queue and len(seen_pages) < MAX_PAGES:
+        url = queue.pop(0)
         if url in seen_pages:
             continue
         seen_pages.add(url)
@@ -145,7 +163,7 @@ def discover(fetcher: Fetcher, website: str, name: str, *, probe: bool = True) -
         if got is None:
             continue
         final, page = got
-        if urlparse(final).path.strip("/") == "" and url != base and registrable_label(domain_of(final)) == registrable_label(domain):
+        if urlparse(final).path.strip("/") == "" and url != base and domain_of(final) == domain:       # (careers.acme.com/ is a page of its own)
             continue   # redirected back to the homepage: that candidate does not exist
         first_ok = first_ok or final
         page_html_for_careers[final] = page
@@ -155,9 +173,12 @@ def discover(fetcher: Fetcher, website: str, name: str, *, probe: bool = True) -
             info.careers_url = final
             return info
         if not jsonld_page and jsonld.parse_html(page, final):
-            jsonld_page = final
-        if len(page_html_for_careers) >= 3:
-            break
+            # The page of a single role disappears with the role: remember the list it was found on (its links are followed)
+            jsonld_page = found_on.get(url, final) if JOB_LINK.search(urlparse(final).path) else final
+        # "Careers" is often a culture page with a button to the real list: look one click further, best link first
+        deeper = [u for u in career_candidates(page, final)[:2] if u not in seen_pages and u not in queue and u != final]
+        found_on.update(dict.fromkeys(deeper, final))
+        queue[:0] = deeper
 
     info.careers_url = first_ok
     if probe:

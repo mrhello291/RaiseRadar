@@ -315,7 +315,7 @@ class Outreach:
         return {norm_name(a["company"]) for a in self.tracker.list() if a["status"] in ("applied", "interviewing", "offer", "rejected")}
 
     def _funding(self, company_id: int) -> str:
-        r = self.db.conn.execute("SELECT round, amount_text, announced_at FROM funding WHERE company_id=? ORDER BY announced_at DESC LIMIT 1", (company_id,)).fetchone()
+        r = self.db.conn.execute("SELECT round, amount_text, announced_at FROM funding WHERE company_id=? AND stale=0 ORDER BY announced_at DESC LIMIT 1", (company_id,)).fetchone()
         if not r or not r["round"]:
             return ""
         age = days_since(r["announced_at"])

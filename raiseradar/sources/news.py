@@ -18,9 +18,9 @@ _FUNDING_WORDS = re.compile(r"\b(raises?|raised|secures?|secured|closes?|lands?|
 
 
 def google_news_url(query: str, edition: str, days: int) -> str:
-    """edition 'IN:IN:en' -> gl=IN, ceid=IN:en, hl=en-IN"""
+    """edition 'IN:IN:en' -> gl=IN, ceid=IN:en, hl=en-IN. days=0 searches without a time limit."""
     gl, country, lang = (edition.split(":") + ["US", "en"])[:3]
-    q = quote_plus(f"{query} when:{days}d")
+    q = quote_plus(f"{query} when:{days}d" if days else query)
     return f"https://news.google.com/rss/search?q={q}&hl={lang}-{gl}&gl={gl}&ceid={country}:{lang}"
 
 

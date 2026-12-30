@@ -68,6 +68,8 @@ def company_score(funding: list[dict], active_jobs: int, matched_jobs: int, is_y
         d = days_since(f.get("announced_at"))
         recency = max(0.0, 1.0 - (d if d is not None else 180) / 180.0)
         best = max(best, recency * ROUND_WEIGHT.get(f.get("round"), 0.5))
+    if len({f.get("source_name") for f in funding}) == 1 and funding[0].get("source_name") != "manual":
+        best *= 0.9         # one publisher only: could be wrong or old
     if is_yc and not funding:
         best = 0.35
     hiring = min(1.0, math.log1p(active_jobs) / math.log1p(25)) if active_jobs else 0.0

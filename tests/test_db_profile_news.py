@@ -14,7 +14,7 @@ def test_upsert_company_merges_without_overwriting(db):
     assert cid2 == cid and not created2
     c = db.get_company(cid)
     assert c["description"] == "Makes anvils"              # existing value kept
-    assert c["country"] == "US" and c["website"] == "https://acme.com"   # empty values filled
+    assert c["country"] == "United States" and c["website"] == "https://acme.com"   # empty values filled
     assert c["origins"] == ["news", "yc"] and c["extra"] == {"yc_batch": "W20"}
 
 
@@ -155,7 +155,7 @@ def test_duplicate_companies_with_the_same_website_are_merged(db):
     db.sync_jobs(b, [job(1)], now_iso())
     unrelated, _ = db.upsert_company("Other", website="https://other.com", domain="other.com")
     assert db.merge_duplicates_by_domain() == [("Upwind Security", "Upwind")]
-    assert db.find_company("Upwind Security") is None
+    assert db.get_company(b) is None and db.find_company("Upwind Security")["id"] == a      # the old name leads to the kept company
     keep = db.get_company(a)
     assert keep["origins"] == ["yc", "news"] and keep["country"] == "Israel" and keep["description"] == "cloud security"
     assert [f["round"] for f in db.funding_for(a)] == ["Series B"] and db.jobs_for(b) == []

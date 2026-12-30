@@ -5,9 +5,10 @@ import logging
 import threading
 import time
 from urllib.parse import urlparse
-from urllib.robotparser import RobotFileParser
 
 import httpx
+
+from . import robots
 
 log = logging.getLogger(__name__)
 
@@ -34,7 +35,7 @@ class Fetcher:
         )
         self._next: dict[str, float] = {}
         self._lock = threading.Lock()
-        self._robots: dict[str, RobotFileParser | None] = {}
+        self._robots: dict[str, list[tuple[bool, str]]] = {}      # origin -> its rules for us
 
     # -- throttling -----------------------------------------------------------------
     def _throttle(self, host: str) -> None:
@@ -105,18 +106,14 @@ class Fetcher:
         origin = f"{p.scheme}://{p.netloc}"
         with self._lock:
             known = origin in self._robots
-            rp = self._robots.get(origin)
+            rules = self._robots.get(origin, [])
         if not known:
-            rp = None
             resp = self.get(origin + "/robots.txt", retries=0)
             if resp is not None and resp.status_code == 200 and "html" not in resp.headers.get("content-type", ""):
-                rp = RobotFileParser()
-                rp.parse(resp.text.splitlines())
+                rules = robots.parse(resp.text, self.user_agent)
             with self._lock:
-                self._robots[origin] = rp
-        if rp is None:  # missing/unreadable robots.txt -> allowed
-            return True
-        return rp.can_fetch(self.user_agent, url) or rp.can_fetch("*", url)
+                self._robots[origin] = rules
+        return robots.allowed(rules, url)       # missing/unreadable robots.txt: no rules, allowed
 
     def close(self) -> None:
         self.client.close()

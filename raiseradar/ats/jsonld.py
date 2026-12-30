@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from html import unescape
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
@@ -65,22 +66,27 @@ def parse_html(html: str, page_url: str) -> list[RawJob]:
             types = types if isinstance(types, list) else [types]
             if "JobPosting" not in types or not node.get("title"):
                 continue
-            url = urljoin(page_url, node.get("url") or "") if node.get("url") else page_url
-            ident = node.get("identifier")
-            ident = ident.get("value") if isinstance(ident, dict) else ident
-            et = node.get("employmentType")
-            jobs.append(RawJob(
-                ext_id=str(ident or sha(url + node["title"], 12)),
-                title=str(node["title"]).strip(),
-                url=url,
-                apply_url=url,
-                location=_location(node),
-                remote=True if node.get("jobLocationType") == "TELECOMMUTE" else None,
-                workplace="remote" if node.get("jobLocationType") == "TELECOMMUTE" else "",
-                department=str(node.get("occupationalCategory") or ""),
-                employment_type=", ".join(et) if isinstance(et, list) else str(et or ""),
-                posted_at=parse_dt(node.get("datePosted")),
-                description=strip_html(node.get("description")),
-                salary_text=_salary(node),
-            ))
+            jobs.append(job_from_node(node, page_url))
     return jobs
+
+
+def job_from_node(node: dict, page_url: str) -> RawJob:
+    """A schema.org JobPosting object (with at least a title) as a RawJob."""
+    url = urljoin(page_url, node.get("url") or "") if node.get("url") else page_url
+    ident = node.get("identifier")
+    ident = ident.get("value") if isinstance(ident, dict) else ident
+    et = node.get("employmentType")
+    return RawJob(
+        ext_id=str(ident or sha(url + str(node["title"]), 12)),
+        title=unescape(str(node["title"])).strip(),      # some sites write "Brand &amp; Partnerships" here
+        url=url,
+        apply_url=url,
+        location=unescape(_location(node)),
+        remote=True if node.get("jobLocationType") == "TELECOMMUTE" else None,
+        workplace="remote" if node.get("jobLocationType") == "TELECOMMUTE" else "",
+        department=str(node.get("occupationalCategory") or ""),
+        employment_type=", ".join(et) if isinstance(et, list) else str(et or ""),
+        posted_at=parse_dt(node.get("datePosted")),
+        description=strip_html(node.get("description")),
+        salary_text=_salary(node),
+    )

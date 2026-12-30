@@ -31,6 +31,9 @@ jobs:
     timeout-minutes: 120
     env:
       MODE: ${{ inputs.mode || 'full' }}
+    outputs:
+      result: ${{ steps.report.outcome }}
+      page: ${{ steps.page.outcome }}
     steps:
       - uses: actions/checkout@v7
 
@@ -49,7 +52,10 @@ jobs:
           key: raiseradar-data-${{ github.run_id }}
           restore-keys: raiseradar-data-
 
+      # A run in which one step failed still writes a good page: publish it, and let the last job show the failure.
       - name: Build the report
+        id: report
+        continue-on-error: true
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           RAISERADAR_CONTACT: ${{ vars.RAISERADAR_CONTACT }}
@@ -58,8 +64,10 @@ jobs:
             demo)
               raiseradar demo --out reports ;;
             jobs)
-              raiseradar jobs
-              raiseradar report --public ;;
+              code=0
+              raiseradar jobs || code=$?
+              raiseradar report --public
+              exit $code ;;
             *)
               if [ -n "$OPENROUTER_API_KEY" ]; then
                 raiseradar run --public
@@ -82,11 +90,14 @@ jobs:
         run: cat reports/digest.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-pages-artifact@v5
+        id: page
+        if: ${{ hashFiles('reports/index.html') != '' }}
         with:
           path: reports
 
   deploy:
     needs: build
+    if: ${{ needs.build.outputs.page == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -97,3 +108,13 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v5
+
+  # Turns the run red (GitHub then emails you) when the update failed or only partly worked.
+  check:
+    needs: [build, deploy]
+    if: ${{ always() && needs.build.outputs.result == 'failure' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error title=The update had a problem::See the end of the step 'Build the report'. The page was still published if a report could be written."
+          exit 1

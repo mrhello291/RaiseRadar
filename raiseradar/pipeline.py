@@ -8,12 +8,14 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 from . import careers as careers_mod
+from . import freshness
 from .config import Config
 from .db import DB
 from .experience import Experience, extract_experience, find_salary, infer_workplace, level_to_years, role_family, seniority_of
 from .extract import extract_funding
 from .http import Fetcher
 from .llm import LLMClient, LLMError, LLMQuotaExceeded
+from .places import guess_country
 from .profile import Profile
 from .resolve import resolve_website
 from .sources import news as news_src
@@ -31,14 +33,16 @@ class Pipeline:
         self.cfg, self.db, self.fetcher, self.llm = cfg, db, fetcher, llm
         self.profile = Profile.from_config(cfg["profile"])
         self.workers = int(cfg["http"]["workers"])
+        self.problems: list[str] = []       # what went wrong in this run; shown on the page and used for the failure alert
 
     # ------------------------------------------------------------------ helpers
     def _parallel(self, fn: Callable, items: list):
+        """fn(item) for every item, in order, each handed over as soon as it is ready: what is done is saved even if the run is stopped."""
         if not items:
-            return []
+            return
         ex = ThreadPoolExecutor(max_workers=self.workers)
         try:
-            return list(ex.map(fn, items))
+            yield from ex.map(fn, items)
         except BaseException:           # e.g. Ctrl-C: drop the queued work instead of waiting for all of it
             ex.shutdown(wait=False, cancel_futures=True)
             raise
@@ -71,7 +75,8 @@ class Pipeline:
     def discover_news(self) -> dict:
         stats = {"articles": 0, "new": 0, "candidates": 0, "llm_calls": 0, "funding_items": 0, "new_companies": 0, "given_up": 0}
         ncfg, fcfg = self.cfg["news"], self.cfg["funding"]
-        urls = news_src.build_feed_urls(fcfg["target_rounds"], ncfg["editions"], int(ncfg["lookback_days"]), ncfg["extra_feeds"])
+        editions = ncfg["editions"] if ncfg["google_news"] else []
+        urls = news_src.build_feed_urls(fcfg["target_rounds"], editions, int(ncfg["lookback_days"]), ncfg["extra_feeds"])
         arts = news_src.collect_articles(self.fetcher, urls)
         stats["articles"] = len(arts)
         known = self.db.known_article_ids(a.id for a in arts)
@@ -147,10 +152,57 @@ class Pipeline:
         return True
 
     def merge_duplicates(self) -> int:
-        merged = self.db.merge_duplicates_by_domain()
-        for dropped, kept in merged:
-            log.info("merged duplicate company %r into %r (same website)", dropped, kept)
-        return len(merged)
+        n = 0
+        for why, merged in (("same website", self.db.merge_duplicates_by_domain()), ("same funding round", self.db.merge_duplicates_by_round())):
+            for dropped, kept in merged:
+                log.info("merged duplicate company %r into %r (%s)", dropped, kept, why)
+            n += len(merged)
+        return n
+
+    def check_funding_age(self, limit: int = 0) -> dict:
+        """Find old rounds that a feed offers with a new date (see freshness.py). Each round is looked up once."""
+        stats = {"rounds_checked": 0, "rounds_old": 0}
+        todo = []
+        for r in self.db.unchecked_rounds():
+            if not r["announced_at"]:
+                continue
+            if r["publishers"] >= freshness.ENOUGH_PUBLISHERS:
+                self.db.mark_round(r["company_id"], r["round"], False, f"reported by {r['publishers']} publishers")
+            else:
+                todo.append(r)
+        if not self.cfg["news"]["google_news"]:     # nothing to search with: such rounds are shown as "one source only"
+            return stats
+        todo = todo[: limit or int(self.cfg["news"]["max_age_checks_per_run"])]
+
+        def work(r):
+            reports = [f for f in rows[r["company_id"]] if f["round"] == r["round"]]
+            try:
+                return r, freshness.check_round(self.fetcher, r["name"], r["round"], reports, r["announced_at"])
+            except Exception as exc:
+                log.warning("age check failed for %s: %s", r["name"], exc)
+                return r, None
+
+        rows = {r["company_id"]: self.db.funding_for(r["company_id"], include_stale=True) for r in todo}
+        fresh = []
+        for r, verdict in self._parallel(work, todo):
+            if verdict is None:             # search unavailable: ask again next time
+                continue
+            old, note = verdict
+            self.db.mark_round(r["company_id"], r["round"], old, note)
+            stats["rounds_checked"] += 1
+            if old:
+                stats["rounds_old"] += 1
+                log.info("old news  %-28s %s is not new (%s)", r["name"], r["round"], note)
+            else:
+                fresh.append(r)
+        record = self.db.publisher_record()
+        for r in fresh:                     # second pass, now that the publishers' records are known
+            names = {f["source_name"] for f in rows[r["company_id"]] if f["round"] == r["round"]}
+            if len(names) == 1 and freshness.unreliable(record.get(only := next(iter(names)))):
+                self.db.mark_round(r["company_id"], r["round"], True, f"unconfirmed: only {only} reports it, and that site re-dates old stories")
+                stats["rounds_old"] += 1
+                log.info("old news  %-28s %s: only %s reports it, which re-dates old stories", r["name"], r["round"], only)
+        return stats
 
     # ------------------------------------------------------------------ stage 2: YC
     def discover_yc(self) -> dict:
@@ -183,7 +235,8 @@ class Pipeline:
         def work(c):
             hint = None if c["website"] else (c.get("extra") or {}).get("website_hint")
             try:
-                return c, resolve_website(self.fetcher, c["name"], country=c.get("country"), hint=hint, description=c.get("description"))
+                return c, resolve_website(self.fetcher, c["name"], country=c.get("country"), hint=hint, description=c.get("description"),
+                                          suggest=bool(self.cfg["resolve"]["suggest_domains"]))
             except Exception as exc:   # one bad company must not kill the stage
                 log.warning("resolve failed for %s: %s", c["name"], exc)
                 return c, None
@@ -281,7 +334,7 @@ class Pipeline:
                 log.warning("job fetch failed for %s: %s", c["name"], exc)
                 return c, None
 
-        totals = {"companies_with_jobs": 0, "jobs_active": 0, "jobs_new": 0, "jobs_closed": 0, "boards_unreachable": 0}
+        totals = {"companies_with_jobs": 0, "jobs_active": 0, "jobs_new": 0, "jobs_closed": 0, "boards_unreachable": 0, "companies_failed": 0}
         seen_at = now_iso()
         hc = self.cfg["history"]
         for c, raws in self._parallel(work, todo):
@@ -289,10 +342,17 @@ class Pipeline:
                 self.db.update_company(c["id"], jobs_status="unreachable")
                 totals["boards_unreachable"] += 1
                 continue
-            jobs = [self.enrich_job(r, c["ats"], c["ats_slug"]) for r in raws if r.title]
-            new, _upd, closed = self.db.sync_jobs(c["id"], jobs, seen_at, first_fetch=c["jobs_fetched_at"] is None,
-                                                  close_after=int(hc["close_after_fetches"]), mass_close_after=int(hc["mass_close_after_fetches"]))
-            self.db.update_company(c["id"], jobs_fetched_at=seen_at, jobs_status="ok" if jobs else "empty")
+            try:
+                jobs = [self.enrich_job(r, c["ats"], c["ats_slug"]) for r in raws if r.title]
+                new, _upd, closed = self.db.sync_jobs(c["id"], jobs, seen_at, first_fetch=c["jobs_fetched_at"] is None,
+                                                      close_after=int(hc["close_after_fetches"]), mass_close_after=int(hc["mass_close_after_fetches"]))
+                self.db.update_company(c["id"], jobs_fetched_at=seen_at, jobs_status="ok" if jobs else "empty")
+                self._guess_country(c, jobs)
+            except Exception:       # one company with odd data must not hide every company after it
+                self.db.rollback()
+                totals["companies_failed"] += 1
+                log.exception("could not store the roles of %s; continuing with the next company", c["name"])
+                continue
             totals["companies_with_jobs"] += int(bool(jobs))
             totals["jobs_active"] += len(jobs)
             totals["jobs_new"] += new
@@ -301,7 +361,24 @@ class Pipeline:
         keep = int(hc["keep_closed_text_days"])
         if keep > 0:
             self.db.trim_history((datetime.now(timezone.utc) - timedelta(days=keep)).replace(microsecond=0).isoformat())
+        bad = totals["boards_unreachable"] + totals["companies_failed"]
+        if len(todo) >= 5 and bad * 2 > len(todo):      # a few failures are normal; most of them failing is not
+            self.problems.append(f"the open roles of {bad} of {len(todo)} companies could not be refreshed"
+                                 + (" (no internet connection?)" if totals["boards_unreachable"] == len(todo) else ""))
         return totals
+
+    def _guess_country(self, c: dict, jobs: list[dict] | None = None) -> None:
+        """Companies whose country the news did not state get a guess with its reason, which the report labels as a guess."""
+        if c.get("country"):
+            return
+        guess = guess_country(c["name"], c.get("domain"), [f["headline"] for f in self.db.funding_for(c["id"])], [j["location"] or "" for j in jobs or []])
+        if guess and guess != (c.get("extra") or {}).get("country_guess"):
+            self.db.update_company(c["id"], extra={**(c.get("extra") or {}), "country_guess": guess})
+
+    def guess_countries(self) -> None:
+        for c in self.scoped():
+            if not c.get("country"):
+                self._guess_country(c, self.db.jobs_for(c["id"]))
 
     # ------------------------------------------------------------------ everything
     def run_all(self, *, news: bool = True, yc: bool = True, limit: int = 0) -> dict:
@@ -310,16 +387,25 @@ class Pipeline:
             log.info("First run on an empty database: expect roughly 30 minutes (free LLM models are slow and every company "
                      "site is checked once). Later runs only look at what is new and take a few minutes. "
                      "Safe to interrupt with Ctrl-C: the next run continues where this one stopped.")
+        def stage(label: str, *steps: Callable[[], dict | None]) -> None:
+            """Run the steps of one stage. A step that fails is reported and the rest still runs: old companies keep
+            getting fresh roles when, say, the news step is broken."""
+            log.info(label)
+            for step in steps:
+                try:
+                    stats.update(step() or {})
+                except Exception as exc:
+                    self.db.rollback()
+                    log.exception("%s failed; continuing with the next step", label)
+                    self.problems.append(f"{label.split('] ')[-1]}: {type(exc).__name__}: {str(exc)[:200]}")
+
         if news:
-            log.info("[1/5] reading funding news")
-            stats.update(self.discover_news())
+            stage("[1/5] reading funding news", self.discover_news, self.check_funding_age)
         if yc:
-            log.info("[2/5] Y Combinator list")
-            stats.update(self.discover_yc())
-        log.info("[3/5] finding company websites")
-        stats.update(self.resolve_websites(limit))
-        log.info("[4/5] finding careers pages / job boards")
-        stats.update(self.discover_careers(limit))
-        log.info("[5/5] fetching open roles")
-        stats.update(self.fetch_jobs(limit))
+            stage("[2/5] Y Combinator list", self.discover_yc)
+        stage("[3/5] finding company websites", lambda: self.resolve_websites(limit))
+        stage("[4/5] finding careers pages / job boards", lambda: self.discover_careers(limit))
+        stage("[5/5] fetching open roles", lambda: self.fetch_jobs(limit), self.guess_countries)
+        if self.problems:
+            stats["problems"] = list(self.problems)
         return stats

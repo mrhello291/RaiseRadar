@@ -57,7 +57,7 @@ def test_write_demo_touches_only_its_folder(tmp_path, monkeypatch):
     assert info["demo"] and Path(info["report"]) == out / "index.html"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["out"]               # no data/ folder, no .env, nothing else
     html = (out / "index.html").read_text()
-    assert "Sample data." in html and 'id="demo" hidden' in html and '"demo": {"profile"' in html
+    assert "Sample data." in html and 'id="demo" hidden' in html and '"demo":{"profile"' in html
     assert json.loads((out / "data.json").read_text())["demo"]
     assert (out / "jobs.csv").exists() and (out / "digest.md").exists()
 

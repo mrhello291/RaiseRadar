@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import ats as ats_mod
+from . import openings
 from .experience import Experience
 from .pipeline import Pipeline
 from .profile import company_score
@@ -34,6 +35,8 @@ def _group_funding(rows: list[dict]) -> list[dict]:
     out = sorted(groups.values(), key=lambda g: g["announced_at"] or "", reverse=True)
     for g in out:
         g["sources"].sort(key=lambda s: s["date"] or "")
+        g["publishers"] = len({(s["name"] or "").lower() for s in g["sources"]})
+        g["single_source"] = g["publishers"] == 1 and g["sources"][0]["name"] != "manual"
     return out
 
 
@@ -53,6 +56,12 @@ def _company_is_new(funding: list[dict], new_days: float) -> bool:
     """A "new" company is one whose funding was announced in the last few days."""
     ages = [days_since(f["announced_at"]) for f in funding]
     return any(a is not None and a <= new_days for a in ages)
+
+
+def company_kind(origins: list[str], funding: list[dict]) -> str:
+    """Why a company is listed: "funded" (a recent round was found), "manual" (you added it) or "yc" (it is only on
+    Y Combinator's hiring list; no recent round is known). The pages must never call the last kind recently funded."""
+    return "funded" if funding else "manual" if "manual" in origins else "yc"
 
 
 MIN_TREND_DAYS = 3      # a change in open roles is only reported once the history spans at least this many days
@@ -88,6 +97,7 @@ def build_data(p: Pipeline, tracker: bool = False) -> dict:
     today = datetime.now(timezone.utc).date()
     trend_from = (today - timedelta(days=int(hc["trend_days"]))).isoformat()
     closed_from = (datetime.now(timezone.utc) - timedelta(days=int(hc["show_closed_days"]))).replace(microsecond=0).isoformat()
+    old_days = float(p.cfg["report"]["old_role_days"])
     companies = []
     for c in p.scoped():
         funding = _group_funding(p.db.funding_for(c["id"]))
@@ -104,15 +114,18 @@ def build_data(p: Pipeline, tracker: bool = False) -> dict:
                 "salary": j["salary_text"], "matches": bool(j["matches_profile"]) and p.profile.active,
                 "seen_at": None if j.get("baseline") else j["first_seen"],
                 "is_new": _job_is_new(j, new_days),
+                "old": bool(old_days) and (days_since(j["posted_at"]) or 0) > old_days,
                 "description": j["description"] or "",
             })
         jobs.sort(key=lambda j: (not j["matches"], not j["is_new"], j["title"].lower()))
         matched = sum(1 for j in jobs if j["matches"])
         extra = c.get("extra") or {}
         trend = [list(t) for t in p.db.open_counts(c["id"], trend_from)]
+        guess = extra.get("country_guess") if not c["country"] else None
         companies.append({
             "id": c["id"], "name": c["name"], "website": c["website"], "website_confidence": c["website_confidence"],
-            "description": c["description"], "country": c["country"], "city": c["city"], "origins": c["origins"],
+            "description": c["description"], "country": c["country"] or (guess or {}).get("country"), "country_guess": (guess or {}).get("why"),
+            "city": c["city"], "origins": c["origins"], "kind": company_kind(c["origins"], funding),
             "yc": {"batch": extra.get("yc_batch"), "url": extra.get("yc_url"), "team": extra.get("team_size")} if "yc" in c["origins"] else None,
             "careers_url": c["careers_url"], "ats": c["ats"], "ats_confidence": c["ats_confidence"],
             "board_url": ats_mod.board_url(c["ats"], c["ats_slug"]) if c["ats"] in ats_mod.ADAPTERS and c["ats_slug"] else None,
@@ -126,6 +139,7 @@ def build_data(p: Pipeline, tracker: bool = False) -> dict:
     data = {
         "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         "demo": False,
+        "data_as_of": p.db.data_as_of(), "problems": list(p.problems), "old_role_days": old_days,
         "profile": {"active": p.profile.active, "max_experience": p.profile.max_experience, "locations": p.profile.locations},
         "companies": companies,
     }
@@ -140,13 +154,13 @@ def build_data(p: Pipeline, tracker: bool = False) -> dict:
 def write_csv(data: dict, out_dir: Path) -> None:
     with open(out_dir / "companies.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["company", "website", "country", "city", "latest_round", "amount", "announced_at", "investors", "found_via", "found_via_url",
+        w.writerow(["company", "website", "country", "city", "latest_round", "amount", "announced_at", "investors", "found_via", "found_via_url", "publishers", "kind",
                     "careers_url", "ats", "open_jobs", "matching_jobs", "open_change", "open_change_days", "score"])
         for c in data["companies"]:
             f = c["funding"][0] if c["funding"] else {}
             src = (f.get("sources") or [{}])[0]
             w.writerow([c["name"], c["website"], c["country"], c["city"], f.get("round", ""), f.get("amount_text") or f.get("amount_usd_m") or "",
-                        f.get("announced_at", ""), "; ".join(f.get("investors", [])), src.get("name", ""), src.get("url", ""),
+                        f.get("announced_at", ""), "; ".join(f.get("investors", [])), src.get("name", ""), src.get("url", ""), f.get("publishers", ""), c["kind"],
                         c["board_url"] or c["careers_url"], c["ats"], c["open"], c["matched"],
                         (c["open_change"] or {}).get("change", ""), (c["open_change"] or {}).get("days", ""), c["score"]])
     with open(out_dir / "jobs.csv", "w", newline="", encoding="utf-8") as fh:
@@ -199,6 +213,7 @@ def excerpt(text: str, chars: int) -> tuple[str, bool]:
 def make_public(data: dict, jd_chars: int) -> dict:
     """Prepare a report for a public website: job descriptions are the employers' text, so show an excerpt and link to the posting."""
     data["public"] = {"jd_chars": jd_chars}
+    data["problems"] = []           # for the owner; a visitor only sees how old the data is
     for c in data["companies"]:
         for j in c["jobs"]:
             j["description"], j["excerpt"] = excerpt(j["description"], jd_chars)
@@ -216,15 +231,44 @@ def write_report(p: Pipeline, out_dir: Path | None = None, public: bool | None =
     return write_files(data, out_dir or p.cfg.path("general", "report_dir"))
 
 
+JD_FIELDS = ("description", "exp_mentions", "apply_url")     # loaded only when a role is opened: they were most of the page
+# Left out of the page when a role has just this value; the page fills them in again.
+JOB_DEFAULTS = {"relisted": False, "department": "", "remote": None, "workplace": "", "type": "", "posted_at": None, "exp_min": None, "exp_max": None,
+                "exp_source": None, "salary": None, "matches": False, "seen_at": None, "is_new": False, "old": False}
+
+
+def _slim(job: dict) -> dict:
+    same = lambda k, v: k in JOB_DEFAULTS and v == JOB_DEFAULTS[k] and type(v) is type(JOB_DEFAULTS[k])
+    return {k: v for k, v in job.items() if k not in JD_FIELDS and not same(k, v)}
+
+
+def write_descriptions(data: dict, folder: Path) -> None:
+    """One small script per company with its job descriptions. A script and not JSON, because a page opened as a file
+    (file://) may load scripts from its own folder but may not fetch() anything."""
+    folder.mkdir(exist_ok=True)
+    wanted = set()
+    for c in data["companies"]:
+        texts = {j["key"]: [j.get("description") or "", j.get("exp_mentions") or [], j.get("apply_url") or ""] for j in c["jobs"]}
+        if texts:
+            wanted.add(name := f"c{c['id']}.js")
+            (folder / name).write_text(f"window.jdLoaded({c['id']},{json.dumps(texts, ensure_ascii=False, separators=(',', ':'))});\n", encoding="utf-8")
+    for old in folder.glob("c*.js"):            # companies that are no longer listed
+        if old.name not in wanted and old.stem[1:].isdigit():
+            old.unlink()
+
+
 def write_files(data: dict, out_dir: Path) -> dict:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    blob = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    light = {**data, "job_defaults": JOB_DEFAULTS, "companies": [{**c, "jobs": [_slim(j) for j in c["jobs"]]} for c in data["companies"]]}
+    blob = json.dumps(light, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     html = HTML.replace("__DATA__", blob)
     data = {k: v for k, v in data.items() if k != "tracker"}      # your applications go into the page only: not data.json, CSV or the digest
     if data.get("public"):
         html = html.replace('<meta charset="utf-8">', '<meta charset="utf-8"><meta name="robots" content="noindex, nofollow">', 1)
     (out_dir / "index.html").write_text(html, encoding="utf-8")
+    write_descriptions(data, out_dir / "jd")
+    openings.write(data, out_dir)
     (out_dir / "data.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     write_csv(data, out_dir)
     write_digest(data, out_dir)
@@ -273,16 +317,17 @@ select.st{padding:3px 6px;font-size:13px;max-width:140px}input.note{width:100%;m
 code.cmd{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:12px}
 @media(max-width:700px){.hide-s{display:none}.bar{position:static}}
 </style></head><body>
-<header><h1>RaiseRadar</h1><div class="sub" id="sub"></div>
+<header><h1>RaiseRadar</h1><div class="sub" id="sub"></div><div class="sub"><a href="openings.html">All openings in one list →</a></div>
 <div class="demo" id="demo" hidden><b>Sample data.</b> Every company, investor, news item and job on this page is made up, so you can try the filters.
 <br><b>To see real companies:</b> run <code>raiseradar setup</code> (paste a free OpenRouter key from openrouter.ai/keys), then <code>raiseradar run</code>.
 The first real run takes about <b>30 minutes</b> because free AI models are slow; later runs take a few minutes.
-No key? <code>raiseradar run --skip-news</code> still shows real Y Combinator companies and their open roles.</div></header>
+No key? <code>raiseradar run --skip-news</code> still shows real Y Combinator companies and their open roles.</div>
+<div class="demo" id="stale" role="status" hidden></div></header>
 <div class="bar">
 <div class="in">
 <input type="search" id="q" placeholder="Search company, job title, investor, country...">
 <select id="round"><option value="">Any round</option></select>
-<select id="origin"><option value="">All sources</option><option value="news">Funding news</option><option value="yc">Y Combinator</option><option value="manual">Added by me</option></select>
+<select id="origin"><option value="">All companies</option><option value="funded">Recently funded</option><option value="yc">Y Combinator, no recent round found</option><option value="manual">Added by me</option></select>
 <select id="country"><option value="">Any HQ country</option></select>
 <select id="sort"><option value="score">Best match</option><option value="funding">Newest funding</option><option value="jobs">Most open roles</option><option value="momentum">Hiring up the most</option></select>
 </div>
@@ -297,6 +342,7 @@ No key? <code>raiseradar run --skip-news</code> still shows real Y Combinator co
 <label class="chk"><input type="checkbox" id="hiring" checked> Hiring only</label>
 <label class="chk"><input type="checkbox" id="mine"> Matches my profile</label>
 <label class="chk"><input type="checkbox" id="fresh"> New only</label>
+<label class="chk" id="oldBox" title="Roles posted long ago are often evergreen adverts that nobody took down"><input type="checkbox" id="showold"> <span id="oldText">Show older roles</span></label>
 <label class="chk" title="Hide companies whose website was auto-matched without enough evidence"><input type="checkbox" id="hideunsure"> Hide unverified websites</label>
 <button class="reset" id="reset" type="button">Reset</button>
 </div></div>
@@ -363,14 +409,37 @@ rounds.forEach(r => $('round').append(h('option', { value: r, text: r })));
 if (!D.profile.active) $('mine').parentElement.style.display = 'none';
 if (D.demo) { $('demo').hidden = false; document.title = 'RaiseRadar (sample data)'; if (D.demo.profile) $('demo').append(h('br'), h('span', { class: 'sub', text: D.demo.profile })); }
 const ageDays = j => { const t = Date.parse(j.posted_at || j.seen_at || ''); return isNaN(t) ? null : (Date.now() - t) / 864e5; };
+if (D.data_as_of && !D.demo) {      // a page that quietly stopped updating is worse than no page
+  const days = (Date.now() - Date.parse(D.data_as_of)) / 864e5, lines = [];
+  if (days > 2) lines.push(`These roles were last checked ${Math.floor(days)} days ago, so some may be gone.` + (D.public ? '' : ' The scheduled update is probably failing: see the end of data/run.log.'));
+  (D.problems || []).forEach(x => lines.push('Last update: ' + x));
+  if (lines.length) { $('stale').hidden = false; $('stale').append(h('b', { text: 'Not up to date. ' }), lines.join(' ')); }
+}
 const ageText = j => j.posted_at ? 'posted ' + ago(j.posted_at) : (j.seen_at ? 'noticed ' + ago(j.seen_at) : '');
-$('sub').textContent = `${D.companies.length} companies · ${D.companies.reduce((s, c) => s + c.open, 0)} open roles · generated ${ago(D.generated_at)} · ` +
+const kinds = k => D.companies.filter(c => c.kind === k).length;
+$('sub').textContent = [[kinds('funded'), 'recently funded'], [kinds('yc'), 'from the Y Combinator hiring list'], [kinds('manual'), 'added by you']].filter(x => x[0]).map(x => x.join(' ')).join(' + ') +
+  ` · ${D.companies.reduce((s, c) => s + c.open, 0)} open roles · generated ${ago(D.generated_at)} · ` +
   (D.profile.locations.length ? 'locations: ' + D.profile.locations.join(', ') : 'no location filter');
 
 const WP = [['remote', 'Remote'], ['hybrid', 'Hybrid'], ['onsite', 'On-site'], ['', 'Not stated']];
 const LV = [['intern', 'Intern'], ['junior', 'Junior'], ['mid', 'Mid'], ['senior', 'Senior'], ['lead/manager', 'Lead / Manager'], ['principal+', 'Principal+'], ['director', 'Director'], ['exec', 'Exec']];
 const sel = { wp: new Set(), lvl: new Set() };
+D.companies.forEach(c => { c.jobs = c.jobs.map(j => ({ ...D.job_defaults, ...j })); });
 const allJobs = D.companies.flatMap(c => c.jobs);
+const nOld = allJobs.filter(j => j.old).length;
+if (nOld) $('oldText').textContent = `Show ${nOld} roles older than ${D.old_role_days} days`; else $('oldBox').style.display = 'none';
+// job descriptions live in jd/c<company>.js and are loaded when a role is opened
+const JD = new Map(), jdWaiting = new Map();
+window.jdLoaded = (id, texts) => { Object.entries(texts).forEach(([k, v]) => JD.set(k, v)); (jdWaiting.get(id) || []).forEach(f => f(true)); jdWaiting.delete(id); };
+function withJd(c, j, fn) {
+  if (JD.has(j.key)) return fn(JD.get(j.key));
+  const done = () => fn(JD.get(j.key) || null);
+  if (jdWaiting.has(c.id)) return void jdWaiting.get(c.id).push(done);
+  jdWaiting.set(c.id, [done]);
+  const s = h('script', { src: `jd/c${c.id}.js?v=${Date.parse(D.generated_at)}` });
+  s.onerror = () => { (jdWaiting.get(c.id) || []).forEach(f => f()); jdWaiting.delete(c.id); };
+  document.head.append(s);
+}
 function makeChips(boxId, defs, key, field) {
   defs.forEach(([v, label]) => {
     const n = allJobs.filter(j => (j[field] || '') === v).length;
@@ -384,7 +453,7 @@ makeChips('wpChips', WP, 'wp', 'workplace');
 makeChips('lvlChips', LV, 'lvl', 'seniority');
 [...new Set(D.companies.map(c => c.country).filter(Boolean))].sort().forEach(x => $('country').append(h('option', { value: x, text: x })));
 
-const IDS = ['q', 'round', 'origin', 'country', 'sort', 'loc', 'family', 'maxexp', 'age', 'track'], CHK = ['hiring', 'mine', 'fresh', 'hideunsure'];
+const IDS = ['q', 'round', 'origin', 'country', 'sort', 'loc', 'family', 'maxexp', 'age', 'track'], CHK = ['hiring', 'mine', 'fresh', 'hideunsure', 'showold'];
 function save() {
   try { localStorage.setItem('cf-filters', JSON.stringify({ v: Object.fromEntries(IDS.map(i => [i, $(i).value])), c: Object.fromEntries(CHK.map(i => [i, $(i).checked])), wp: [...sel.wp], lvl: [...sel.lvl] })); } catch (e) { }
 }
@@ -410,6 +479,7 @@ function jobVisible(j) {
   if ($('age').value) { const d = ageDays(j); if (d === null || d > +$('age').value) return false; }
   if ($('mine').checked && !j.matches) return false;
   if ($('fresh').checked && !j.is_new) return false;
+  if (j.old && !$('showold').checked && !ACTIVE.includes(stOf(j))) return false;
   if (showTrack()) {
     const tf = $('track').value, st = stOf(j);
     if (tf === '' && st === 'ignored') return false;
@@ -428,7 +498,7 @@ function jobVisible(j) {
 }
 function companyVisible(c, jobs) {
   if ($('round').value && !c.funding.some(f => f.round === $('round').value)) return false;
-  if ($('origin').value && !c.origins.includes($('origin').value)) return false;
+  if ($('origin').value && c.kind !== $('origin').value) return false;
   if ($('country').value && c.country !== $('country').value) return false;
   if ($('hideunsure').checked && c.website_confidence === 'unsure') return false;
   const filtering = (showTrack() && !['', 'all'].includes($('track').value)) || $('maxexp').value !== '' || $('age').value || $('family').value || $('mine').checked || $('fresh').checked || sel.wp.size || sel.lvl.size || $('loc').value.trim();
@@ -440,15 +510,21 @@ function companyVisible(c, jobs) {
   }
   return true;
 }
-function jobRows(jobs) {
+const expText = (j, mentions) => mentions.length ? 'Experience mentions: ' + mentions.join('  |  ') : (j.exp_source === 'title' ? 'Experience inferred from the job title' : j.exp_source === 'level' ? 'Experience inferred from the ATS level' : 'No explicit experience requirement found');
+function jobRows(c, jobs) {
   const rows = [], tk = showTrack();
   jobs.forEach(j => {
     const mine = T.apps.get(j.key);
+    const ev = h('div', { class: 'ev' }), body = h('div', { class: 'jd', text: 'Loading the description…' }), apply = h('span');
+    const fill = () => withJd(c, j, t => {
+      ev.textContent = t ? expText(j, t[1]) : ''; body.textContent = t ? t[0] || '(no description published)' : 'The description could not be loaded (is the jd folder next to this page?). Open the posting instead.';
+      apply.replaceChildren(t && t[2] && t[2] !== j.url ? link('Apply →', t[2]) : '');
+    });
+    if (UI.jd.has(j.key)) fill();
     const jd = h('tr', { class: 'jd-row', style: UI.jd.has(j.key) ? '' : 'display:none' }, h('td', { colspan: tk ? 7 : 6 },
-      h('div', { class: 'ev', text: j.exp_mentions.length ? 'Experience mentions: ' + j.exp_mentions.join('  |  ') : (j.exp_source === 'title' ? 'Experience inferred from the job title' : j.exp_source === 'level' ? 'Experience inferred from the ATS level' : 'No explicit experience requirement found') }),
-      h('div', { class: 'jd', text: j.description || '(no description published)' }),
+      ev, body,
       j.excerpt ? h('div', { class: 'sub' }, 'Excerpt only. Full description: ', link('on the employer page', j.url)) : '',
-      h('div', {}, link('Open posting →', j.url), ' ', j.apply_url && j.apply_url !== j.url ? link('Apply →', j.apply_url) : ''),
+      h('div', {}, link('Open posting →', j.url), ' ', apply),
       T.live && mine ? noteBox(mine) : '',
       !D.public && !D.demo && !T.live ? h('div', { class: 'sub', style: 'margin-top:6px' }, 'Track it from a terminal: ', h('code', { class: 'cmd', text: 'raiseradar track set applied ' + j.code })) : ''));
     const tr = h('tr', { class: 'job' },
@@ -458,7 +534,7 @@ function jobRows(jobs) {
       h('td', { class: 'hide-s', text: j.salary || '' }),
       h('td', { class: 'hide-s', text: ageText(j) || '-', title: j.posted_at ? 'Date from the job board' : (j.seen_at ? 'The job board gives no date; this is when this tool first noticed the role' : 'The job board gives no date, and the role was already open when this tool first looked') }));
     if (tk) tr.append(h('td', {}, T.live ? chooser(stOf(j), v => setJob(j, v), '- not tracked -') : stBadge(stOf(j))));
-    tr.onclick = () => { const open = jd.style.display === 'none'; jd.style.display = open ? '' : 'none'; open ? UI.jd.add(j.key) : UI.jd.delete(j.key); };
+    tr.onclick = () => { const open = jd.style.display === 'none'; jd.style.display = open ? '' : 'none'; if (open) fill(); open ? UI.jd.add(j.key) : UI.jd.delete(j.key); };
     rows.push(tr, jd);
   });
   return rows;
@@ -515,9 +591,11 @@ function card(c, jobs) {
   const f = c.funding[0];
   const badges = h('div', { class: 'badges' });
   c.funding.slice(0, 2).forEach(x => badges.append(badge([x.round, x.amount_text || (x.amount_usd_m ? '$' + x.amount_usd_m + 'M' : ''), ago(x.announced_at)].filter(Boolean).join(' · '))));
+  if (f && f.single_source) badges.append(h('span', { class: 'b warn', title: 'Only one publisher reports this round. Check the article before you rely on it.', text: 'one source only' }));
   if (c.yc) badges.append(badge('YC ' + (c.yc.batch || ''), 'warn'));
+  if (c.kind === 'yc') badges.append(h('span', { class: 'b mut', title: 'Listed because Y Combinator marks it as hiring, not because it just raised', text: 'no recent round found' }));
   if (c.is_new) badges.append(badge('NEW company', 'ok'));
-  if (c.country) badges.append(badge([c.city, c.country].filter(Boolean).join(', '), 'mut'));
+  if (c.country) badges.append(h('span', { class: 'b mut', title: c.country_guess ? 'A guess: ' + c.country_guess : 'Headquarters', text: [c.city, c.country].filter(Boolean).join(', ') + (c.country_guess ? ' (likely)' : '') }));
   const oc = c.open_change;
   if (oc && oc.change) badges.append(badge(`${oc.change > 0 ? '+' : '-'}${Math.abs(oc.change)} open role${Math.abs(oc.change) === 1 ? '' : 's'} in ${oc.days}d`, oc.change > 0 ? 'ok' : 'mut'));
   badges.append(c.open ? badge(`${jobs.length}/${c.open} roles shown` + (c.matched ? ` · ${c.matched} fit you` : ''), 'ok') : badge(c.jobs_status ? 'hiring page: ' + c.jobs_status : 'no jobs found', 'mut'));
@@ -537,7 +615,7 @@ function card(c, jobs) {
     badges, meta);
   if (jobs.length) {
     const d = h('details', {}, h('summary', { text: `Open roles (${jobs.length})` }),
-      h('table', {}, h('tr', {}, ...[...['Role', 'Location', 'Experience', 'Level', 'Pay', 'Posted'], ...(showTrack() ? ['My status'] : [])].map((t, i) => h('th', { class: i === 1 || (i > 2 && i < 6) ? 'hide-s' : '', text: t }))), ...jobRows(jobs)));
+      h('table', {}, h('tr', {}, ...[...['Role', 'Location', 'Experience', 'Level', 'Pay', 'Posted'], ...(showTrack() ? ['My status'] : [])].map((t, i) => h('th', { class: i === 1 || (i > 2 && i < 6) ? 'hide-s' : '', text: t }))), ...jobRows(c, jobs)));
     d.open = UI.det.has(c.id) ? UI.det.get(c.id) : jobs.length <= 6;
     d.addEventListener('toggle', () => UI.det.set(c.id, d.open));
     el.append(d);

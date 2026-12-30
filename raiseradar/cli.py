@@ -9,6 +9,9 @@ import time
 import webbrowser
 from pathlib import Path
 
+from . import alert
+from .ats import ADAPTERS
+from .alert import RunProblem
 from .config import Config, load_config
 from .db import DB
 from .http import Fetcher
@@ -28,7 +31,7 @@ def build(cfg: Config, need_llm: bool = True) -> tuple[Pipeline, DB, Fetcher]:
     if need_llm and cfg.openrouter_key:
         lc = cfg["llm"]
         llm = LLMClient(cfg.openrouter_key, lc["models"], cache=db, max_calls=lc["max_calls_per_run"], requests_per_minute=lc["requests_per_minute"],
-                        max_tokens=lc["max_tokens"], reasoning_effort=lc["reasoning_effort"],
+                        max_tokens=lc["max_tokens"], reasoning_effort=lc["reasoning_effort"], base_url=lc["base_url"],
                         debug_log=cfg.path("general", "db_path").parent / "llm_failures.jsonl")
     return Pipeline(cfg, db, fetcher, llm), db, fetcher
 
@@ -54,6 +57,13 @@ def cmd_run(args, cfg):
     print(json.dumps(stats, indent=2))
     print(f"\nOpen: {stats['report']}")
     _open_if_asked(args, stats["report"])
+    _raise_problems(p)
+
+
+def _raise_problems(p: Pipeline) -> None:
+    """After everything is saved: make a partly failed run count as failed (exit code, alert, retry by `serve`)."""
+    if p.problems:
+        raise RunProblem("; ".join(p.problems))
 
 
 def _open(path: Path) -> None:
@@ -159,6 +169,7 @@ def cmd_stage(args, cfg):
         out = {}
         if not args.skip_news:
             out.update(p.discover_news())
+            out.update(p.check_funding_age())
         if not args.skip_yc:
             out.update(p.discover_yc())
     elif args.cmd == "resolve":
@@ -172,11 +183,14 @@ def cmd_stage(args, cfg):
     print(json.dumps(out, indent=2))
     if args.cmd == "report":
         _open_if_asked(args, out.get("report"))
+    _raise_problems(p)
 
 
 def cmd_add(args, cfg):
     """Add (or fix) a company by hand: its website is trusted, and it is always in scope."""
     p, db, f = build(cfg, need_llm=False)
+    if args.website:
+        db.split_alias(args.name, args.website)
     cid, created = db.upsert_company(args.name, origin="manual")
     fields = {"website_confidence": "manual"}
     if args.website:
@@ -639,11 +653,11 @@ def main(argv=None):
         s.set_defaults(fn=cmd_stage)
 
     a = sub.add_parser("add", help="add/fix a company by hand")
-    a.add_argument("name"); a.add_argument("--website"); a.add_argument("--ats", help="greenhouse|lever|ashby|workable|smartrecruiters|recruitee")
+    a.add_argument("name"); a.add_argument("--website"); a.add_argument("--ats", help="job board, e.g. " + "|".join(ADAPTERS))
     a.add_argument("--slug", help="board slug for --ats"); a.add_argument("--round"); a.add_argument("--amount"); a.add_argument("--source")
     a.set_defaults(fn=cmd_add)
 
-    tk = sub.add_parser("track", help="keep track of roles you saved, applied to, or want to hide (stored in data/applications.db)")
+    tk = sub.add_parser("track", help="extra (frozen): keep track of roles you saved, applied to, or want to hide (stored in data/applications.db)")
     ts = tk.add_subparsers(dest="track_cmd", required=True)
     x = ts.add_parser("set", help="set the status of a role: saved, applied, interviewing, offer, rejected, ignored")
     x.add_argument("status"); x.add_argument("query", nargs="+", help="words from the company or title, an 8-character code, or #number")
@@ -659,14 +673,14 @@ def main(argv=None):
     x = ts.add_parser("rm", help="stop tracking a role"); x.add_argument("query", nargs="+")
     tk.set_defaults(fn=cmd_track)
 
-    me_p = sub.add_parser("me", help="your profile for the outreach bot (data/me.toml)")
+    me_p = sub.add_parser("me", help="extra (frozen): your profile for the outreach bot (data/me.toml)")
     ms = me_p.add_subparsers(dest="me_cmd", required=True)
     ms.add_parser("init", help="create data/me.toml from a template (never overwrites)")
     ms.add_parser("show", help="print what the bot knows about you")
     ms.add_parser("check", help="say what is still missing (exit 1 if anything)")
     me_p.set_defaults(fn=cmd_me)
 
-    ot = sub.add_parser("outreach", help="draft cold emails to founders about roles that fit you; you approve from your phone")
+    ot = sub.add_parser("outreach", help="extra (frozen): draft cold emails to founders about roles that fit you; you approve from your phone")
     os_ = ot.add_subparsers(dest="out_cmd", required=True)
     os_.add_parser("setup", help="create the private approval topics and secret in .env and explain the phone and Gmail steps")
     os_.add_parser("check", help="test the mail login (sends nothing), the phone notification and your profile")
@@ -704,11 +718,21 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.cmd is None:    # plain `raiseradar`: the guided start
         args = ap.parse_args((["-c", args.config] if args.config else []) + (["-v"] if args.verbose else []) + ["start"])
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(levelname)-7s %(message)s", datefmt="%H:%M:%S")
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(levelname)-7s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     for noisy in ("httpx", "httpcore", "hpack"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     cfg = load_config(args.config)
-    args.fn(args, cfg)
+    scheduled = args.cmd in ("run", "jobs", "report") and not interactive()     # nobody is watching the terminal: say it on the desktop
+    try:
+        args.fn(args, cfg)
+    except RunProblem as exc:
+        if scheduled:
+            alert.desktop("RaiseRadar: the update is incomplete", str(exc))
+        sys.exit(f"error: {exc}")
+    except Exception as exc:
+        if scheduled:
+            alert.desktop("RaiseRadar: the update failed", f"{type(exc).__name__}: {exc}\nDetails: data/run.log")
+        raise
 
 
 if __name__ == "__main__":

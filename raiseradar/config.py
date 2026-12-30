@@ -19,6 +19,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     "report": {
         "public": False,
         "jd_excerpt_chars": 700,
+        "old_role_days": 90,            # roles posted longer ago are hidden until you tick "show older roles"; 0 = never hide
     },
     "serve": {
         "host": "127.0.0.1",
@@ -32,7 +33,9 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "max_amount_usd_m": 0,
     },
     "news": {
+        "google_news": True,            # its terms allow personal use only: turn it off (and list direct feeds) for a commercial service
         "lookback_days": 14,
+        "max_age_checks_per_run": 150,  # rounds looked up per run to catch old rounds with a new date (one request each, once per round)
         "editions": ["US:US:en", "GB:GB:en", "IN:IN:en", "SG:SG:en"],
         "extra_feeds": [],
         "require_round_keyword": True,
@@ -45,6 +48,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "max_companies": 120,
     },
     "llm": {
+        "base_url": "https://openrouter.ai/api/v1",     # any OpenAI-compatible service
+        "api_key_env": "OPENROUTER_API_KEY",            # name of the variable (in .env) that holds its key
         "models": ["google/gemma-4-31b-it:free", "openrouter/free"],
         "batch_size": 10,
         "max_calls_per_run": 30,
@@ -53,6 +58,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "reasoning_effort": "low",
     },
     "http": {"timeout": 15, "min_delay_per_host": 0.3, "respect_robots": True, "workers": 8},
+    "resolve": {"suggest_domains": True},      # ask a public company directory (Clearbit) when guessing the website from the name fails
     "jobs": {"max_jobs_per_company": 300, "rediscover_days": 14},
     "history": {
         "close_after_fetches": 2,       # a role must be missing from this many fetches in a row to count as closed
@@ -108,7 +114,7 @@ class Config:
 
     @property
     def openrouter_key(self) -> str:
-        return os.environ.get("OPENROUTER_API_KEY", "").strip()
+        return os.environ.get(self.data["llm"]["api_key_env"] or "OPENROUTER_API_KEY", "").strip()
 
     @property
     def user_agent(self) -> str:

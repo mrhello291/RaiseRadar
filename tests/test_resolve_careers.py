@@ -1,4 +1,5 @@
 import pytest
+import pytest
 
 from raiseradar import careers, resolve
 from raiseradar.models import RawJob
@@ -220,11 +221,11 @@ def test_unreachable_homepage_without_board_is_retried_soon():
 
 
 def test_unsupported_board_links_to_the_board_not_the_homepage():
-    home = '<html><nav><a href="https://ats.rippling.com/en-GB/vouch/jobs">Careers</a></nav></html>'
+    home = '<html><nav><a href="https://vouch.wd5.myworkdayjobs.com/en-US/Careers">Careers</a></nav></html>'
     handler = lambda req: html_response(home) if req.url.host == "vouch.com" else html_response("", 404)
     info = careers.discover(make_fetcher(handler), "https://vouch.com", "Vouch", probe=False)
-    assert (info.ats, info.ats_slug, info.supported) == ("rippling", "vouch", False)       # not the locale "en-GB"
-    assert info.careers_url == "https://ats.rippling.com/en-GB/vouch/jobs"
+    assert (info.ats, info.ats_slug, info.supported) == ("workday", "vouch", False)
+    assert info.careers_url == "https://vouch.wd5.myworkdayjobs.com/en-US/Careers"
 
 
 def _site(html_by_host):
@@ -256,3 +257,31 @@ def test_first_word_candidate_still_requires_every_name_word_on_the_page(monkeyp
     monkeypatch.setattr(resolve, "_dns_ok", lambda h: True)
     site = _site({"peak.com": page("Peak - games studio", "Peak makes mobile games. " + FILLER)})
     assert resolve.resolve_website(make_fetcher(site), "Peak Energy") is None
+
+
+# ------------------------------------------------------------------ robots.txt
+@pytest.mark.parametrize("txt, path, ok", [
+    ("User-agent: *\nDisallow: /\nAllow: /careers\nAllow: /careers/", "/careers/", True),            # Keka: the most specific rule wins
+    ("User-agent: *\nDisallow: /\nAllow: /careers", "/about", False),
+    ("User-agent: *\nAllow: /\nDisallow: /careers", "/careers/x", False),
+    ("User-agent: *\nDisallow:", "/x", True),
+    ("User-agent: *\nDisallow: /x\nAllow: /x", "/x", True),                                          # a tie: allowed
+    ("User-agent: *\nAllow: /\n\nUser-agent: TestBot\nDisallow: /", "/x", False),                    # a rule for us by name wins
+    ("User-agent: TestBot\nAllow: /\n\nUser-agent: *\nDisallow: /", "/x", True),
+    ("User-agent: GPTBot\nUser-agent: CCBot\nDisallow: /", "/x", True),
+    ("User-agent: GPTBot\nUser-agent: *\nDisallow: /", "/x", False),
+    ("User-agent: *\nDisallow: /*?page=", "/jobs?page=2", False),
+    ("User-agent: *\nDisallow: /*.pdf$", "/a/b.pdf", False),
+    ("User-agent: *\nDisallow: /*.pdf$", "/a/b.pdf.html", True),
+    ("User-agent: *\nDisallow: /a$", "/ab", True),
+    ("# nothing\nSitemap: https://x/s.xml", "/x", True)])
+def test_robots_follow_the_standard(txt, path, ok):
+    from raiseradar import robots
+    assert robots.allowed(robots.parse(txt, "TestBot/1.0"), "https://acme.com" + path) is ok
+
+
+def test_robots_know_us_by_our_real_name():
+    from raiseradar import robots
+    from raiseradar.config import Config
+    rules = robots.parse("User-agent: *\nAllow: /\n\nUser-agent: RaiseRadar\nDisallow: /", Config().user_agent)
+    assert not robots.allowed(rules, "https://acme.com/x")

@@ -24,3 +24,12 @@ def json_response(data, status=200):
 
 def html_response(html, status=200):
     return httpx.Response(status, text=html, headers={"content-type": "text/html; charset=utf-8"})
+
+
+@pytest.fixture(autouse=True)
+def no_desktop_alerts(monkeypatch):
+    """A test that makes a run fail must not pop up a real notification on the developer's desktop."""
+    from raiseradar import alert
+    sent = []
+    monkeypatch.setattr(alert, "desktop", lambda title, body: sent.append((title, body)) or True)
+    return sent

@@ -9,7 +9,7 @@ import logging
 import re
 import socket
 from dataclasses import dataclass
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -144,11 +144,30 @@ def _dns_ok(host: str) -> bool:
         return False
 
 
+SUGGEST_URL = "https://autocomplete.clearbit.com/v1/companies/suggest"
+
+
+def suggested_domains(fetcher: Fetcher, name: str) -> list[str]:
+    """Domains a public company directory lists under this name. Only ideas: the page still has to prove itself."""
+    data = fetcher.get_json(f"{SUGGEST_URL}?query={quote(name)}", retries=0)
+    want = "".join(distinctive_tokens(name))
+    return [d["domain"].lower() for d in data or [] if isinstance(d, dict) and d.get("domain")
+            and want and "".join(distinctive_tokens(d.get("name") or "")) == want][:3]
+
+
 def resolve_website(fetcher: Fetcher, name: str, *, country: str | None = None, hint: str | None = None,
-                    description: str | None = None, max_probes: int = 24) -> Resolved | None:
+                    description: str | None = None, max_probes: int = 24, suggest: bool = False) -> Resolved | None:
+    guesses = candidate_domains(name, country, hint)
+    found = _first_match(fetcher, name, guesses, hint, description, max_probes)
+    if found is None and suggest:
+        found = _first_match(fetcher, name, [d for d in suggested_domains(fetcher, name) if d not in guesses], hint, description, 3)
+    return found
+
+
+def _first_match(fetcher: Fetcher, name: str, domains: list[str], hint: str | None, description: str | None, max_probes: int) -> Resolved | None:
     probes = 0
     hint_domain = domain_of(hint) if hint else None
-    for dom in candidate_domains(name, country, hint):
+    for dom in domains:
         if probes >= max_probes:
             break
         if not _dns_ok(dom):

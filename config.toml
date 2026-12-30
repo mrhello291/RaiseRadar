@@ -20,6 +20,10 @@ max_amount_usd_m = 0
 
 [news]
 lookback_days = 14
+# Google News is free for personal use only. false = read just the feeds in extra_feeds (needed if you sell what you make).
+google_news = true
+# Some sites re-date old stories. Each new round is looked up once to see whether it was already reported months ago.
+max_age_checks_per_run = 150
 # Google News editions to query (English editions only). Format: "country:ceid-country:language"
 editions = ["US:US:en", "GB:GB:en", "IN:IN:en", "SG:SG:en", "AU:AU:en", "CA:CA:en", "IE:IE:en", "ZA:ZA:en", "NG:NG:en"]
 # Extra RSS feeds (full URLs). Failing feeds are skipped, not fatal.
@@ -27,7 +31,10 @@ extra_feeds = [
   "https://techcrunch.com/category/venture/feed/",
   "https://sifted.eu/feed",
   "https://tech.eu/feed/",
-  "https://techfundingnews.com/feed/",
+  "https://www.eu-startups.com/feed/",
+  "https://www.alleywatch.com/feed/",
+  "https://entrackr.com/rss",
+  "https://www.siliconrepublic.com/feed",
   "https://news.crunchbase.com/feed/",
   "https://inc42.com/buzz/feed/",
   "https://yourstory.com/feed",
@@ -49,7 +56,14 @@ max_team_size = 800
 max_batch_year = 2023
 max_companies = 120
 
+[resolve]
+# When guessing a company's website from its name fails, ask Clearbit's public name-to-domain lookup for ideas.
+suggest_domains = true
+
 [llm]
+# Any OpenAI-compatible service works, e.g. a paid one: set its address and the name of the .env variable with its key.
+# base_url = "https://openrouter.ai/api/v1"
+# api_key_env = "OPENROUTER_API_KEY"
 # Get a free key at https://openrouter.ai/keys and put OPENROUTER_API_KEY in .env
 # Models are tried in order; if one is rate-limited/unavailable the next is used.
 # You can override this list from .env with OPENROUTER_MODEL=a,b,c
@@ -76,6 +90,10 @@ workers = 8
 max_jobs_per_company = 300
 # Re-run careers/ATS discovery for a company at most this often (days).
 rediscover_days = 14
+
+[report]
+# Roles posted longer ago than this start hidden (often evergreen adverts nobody took down). 0 = never hide.
+old_role_days = 90
 
 [history]
 # A role must be missing from this many fetches in a row before it counts as closed (a job board can glitch for one request).
